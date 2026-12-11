@@ -23,8 +23,6 @@
 #include <cub/device/dispatch/dispatch_common.cuh>
 #include <cub/device/dispatch/tuning/tuning_segmented_sort_group_merge.cuh>
 #include <cub/util_arch.cuh>
-#include <cub/warp/warp_load.cuh>
-#include <cub/warp/warp_store.cuh>
 
 #include <cuda/__cmath/ceil_div.h>
 #include <cuda/std/__algorithm/min.h>
@@ -140,46 +138,11 @@ __launch_bounds__(tiny_walk_constants::threads_per_block) _CCCL_KERNEL_ATTRIBUTE
   sort_queue(::cuda::std::integral_constant<int, 4>{}, 2);
 }
 
-// One warp converts bin counts into global ID offsets and initial scatter cursors.
-template <int NumBins>
-_CCCL_DEVICE_API _CCCL_FORCEINLINE void scan_bin_counts(const unsigned* counts, unsigned* offsets, unsigned* cursors)
-{
-  constexpr int items_per_thread = ::cuda::ceil_div(NumBins, detail::warp_threads);
-  using load_t                   = WarpLoad<unsigned, items_per_thread, WARP_LOAD_TRANSPOSE>;
-  using scan_t                   = BlockScan<unsigned, detail::warp_threads>;
-  using store_t                  = WarpStore<unsigned, items_per_thread, WARP_STORE_TRANSPOSE>;
-  __shared__ typename load_t::TempStorage load_storage;
-  __shared__ scan_t::TempStorage scan_storage;
-  __shared__ typename store_t::TempStorage store_storage;
-  unsigned items[items_per_thread];
-  unsigned prefixes[items_per_thread];
-  unsigned cursor_prefixes[items_per_thread];
-  unsigned total;
-  load_t(load_storage).Load(counts, items, NumBins, 0u);
-  scan_t(scan_storage).ExclusiveSum(items, prefixes, total);
-  // WarpStore transposes its input registers; retain a copy for the second output.
-  for (int item = 0; item < items_per_thread; ++item)
-  {
-    cursor_prefixes[item] = prefixes[item];
-  }
-  store_t(store_storage).Store(offsets, prefixes, NumBins);
-  __syncwarp(); // Reuse the transpose storage after every lane has read it.
-  store_t(store_storage).Store(cursors, cursor_prefixes, NumBins);
-  if (threadIdx.x == 0)
-  {
-    offsets[NumBins] = total;
-  }
-}
-
-template <typename Capacities>
-_CCCL_KERNEL_ATTRIBUTES void segment_prefix_kernel(const unsigned* counts, unsigned* offsets, unsigned* cursors)
-{
-  scan_bin_counts<Capacities::size + 1>(counts, offsets, cursors);
-}
-
-// Scatter the walk's deferred IDs into reserved per-bin ranges, reading offsets for deferred segments only.
-// Every deferred segment holds at least inline_cutoff keys, so each has a bin. The walk queued at most
-// max_deferred IDs.
+// Scatter the walk's deferred IDs into per-bin ranges, reading offsets for deferred segments only.
+// Every deferred segment holds at least inline_cutoff keys, so each has a bin. The walk queued and counted at most
+// max_deferred IDs. Each block with work scans the walk's counts into bin offsets, and block 0 writes them, with an
+// end sentinel, to offsets. cursors start at zero and count IDs placed per bin. Offsets left zero are correct when
+// nothing is deferred.
 template <typename Capacities,
           typename BeginIterator,
           typename EndIterator,
@@ -188,17 +151,54 @@ __launch_bounds__(current_policy<PolicySelector>().threads_per_block)
   _CCCL_KERNEL_ATTRIBUTES void compact_scatter_kernel(
     BeginIterator begins,
     EndIterator ends,
+    const unsigned* counts,
     const unsigned* deferred_count,
     const unsigned* deferred_ids,
     unsigned max_deferred,
     unsigned* cursors,
+    unsigned* offsets,
     unsigned* ids) // NOLINT(readability-non-const-parameter)
 {
-  constexpr int total_bins = Capacities::size + 1;
+  constexpr int total_bins        = Capacities::size + 1;
+  constexpr int threads_per_block = current_policy<PolicySelector>().threads_per_block;
+  constexpr int bins_per_thread   = ::cuda::ceil_div(total_bins, threads_per_block);
+  using block_scan_t              = BlockScan<unsigned, threads_per_block>;
+  __shared__ typename block_scan_t::TempStorage scan_storage;
+  __shared__ unsigned bin_offsets_shared[total_bins];
   __shared__ unsigned bin_counts_shared[total_bins];
   __shared__ unsigned bin_starts_shared[total_bins];
   const unsigned num_deferred = (::cuda::std::min) (*deferred_count, max_deferred);
-  const auto tile_stride      = static_cast<unsigned long long>(gridDim.x) * blockDim.x;
+  if (static_cast<unsigned long long>(blockIdx.x) * blockDim.x >= num_deferred)
+  {
+    return;
+  }
+  {
+    const int first_bin = static_cast<int>(threadIdx.x) * bins_per_thread;
+    unsigned bin_counts[bins_per_thread];
+    unsigned bin_offsets[bins_per_thread];
+    for (int item = 0; item < bins_per_thread; ++item)
+    {
+      bin_counts[item] = first_bin + item < total_bins ? counts[first_bin + item] : 0u;
+    }
+    unsigned total = 0;
+    block_scan_t(scan_storage).ExclusiveSum(bin_counts, bin_offsets, total);
+    for (int item = 0; item < bins_per_thread; ++item)
+    {
+      if (first_bin + item < total_bins)
+      {
+        bin_offsets_shared[first_bin + item] = bin_offsets[item];
+        if (blockIdx.x == 0)
+        {
+          offsets[first_bin + item] = bin_offsets[item];
+        }
+      }
+    }
+    if (blockIdx.x == 0 && threadIdx.x == 0)
+    {
+      offsets[total_bins] = total;
+    }
+  }
+  const auto tile_stride = static_cast<unsigned long long>(gridDim.x) * blockDim.x;
   for (auto tile_begin = static_cast<unsigned long long>(blockIdx.x) * blockDim.x; tile_begin < num_deferred;
        tile_begin += tile_stride)
   {
@@ -225,7 +225,7 @@ __launch_bounds__(current_policy<PolicySelector>().threads_per_block)
     {
       if (bin_counts_shared[i])
       {
-        bin_starts_shared[i] = atomicAdd(&cursors[i], bin_counts_shared[i]);
+        bin_starts_shared[i] = bin_offsets_shared[i] + atomicAdd(&cursors[i], bin_counts_shared[i]);
       }
     }
     __syncthreads();
