@@ -41,7 +41,13 @@ struct agent_tiny_sort
   template <int LogicalWarpThreads>
   struct logical_warp
   {
-    using load_t  = WarpLoad<Key, items_per_thread, WARP_LOAD_TRANSPOSE, LogicalWarpThreads>;
+    // A single thread's blocked and striped arrangements match, so transposing would only round-trip through
+    // shared memory.
+    using load_t =
+      WarpLoad<Key,
+               items_per_thread,
+               LogicalWarpThreads == 1 ? WARP_LOAD_DIRECT : WARP_LOAD_TRANSPOSE,
+               LogicalWarpThreads>;
     using sort_t  = WarpMergeSort<Key, items_per_thread, LogicalWarpThreads>;
     using store_t = WarpStore<Key, items_per_thread, WARP_STORE_DIRECT, LogicalWarpThreads>;
     union temp_storage
