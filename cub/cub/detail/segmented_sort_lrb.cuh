@@ -74,8 +74,11 @@ struct capacity_list
 // the tiny sorter provides storage for logical warps of exactly 1, 2, and 4 threads.
 struct tiny_walk_constants
 {
-  static constexpr int threads_per_block       = 32;
+  static constexpr int threads_per_block = 32;
+  // The largest tile, which sizes the walk's shared queues; dispatch halves it while the grid would be short of
+  // min_waves waves of resident blocks.
   static constexpr int segments_per_thread     = 4;
+  static constexpr int min_waves               = 2;
   static constexpr int items_per_thread        = 9;
   static constexpr int max_threads_per_segment = 4;
   // Exclusive: the walk sorts shorter segments; this length and longer go to capacity bins.

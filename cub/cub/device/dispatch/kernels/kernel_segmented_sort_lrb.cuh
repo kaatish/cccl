@@ -35,17 +35,19 @@ CUB_NAMESPACE_BEGIN
 
 namespace detail::segmented_sort_lrb
 {
-// Each block walks one tile of threads_per_block * segments_per_thread segments. Empty segments are skipped,
-// singletons are copied, and segments shorter than inline_cutoff are queued by logical warp size and sorted
-// by the block. Longer segments are counted by capacity and appended to deferred_ids in no particular order;
-// the block flushes its counts only if it found one. deferred_ids holds max_deferred IDs, which covers every
-// deferred segment of a valid input. deferred_count counts all of them, but segments past max_deferred are
-// neither queued nor counted by capacity, so overlapping segments cannot write past the ID buffers.
+// Each block walks one tile of threads_per_block * segments_per_thread segments, where segments_per_thread is at
+// most tiny_walk_constants::segments_per_thread. Empty segments are skipped, singletons are copied, and segments
+// shorter than inline_cutoff are queued by logical warp size and sorted by the block. Longer segments are counted by
+// capacity and appended to deferred_ids in no particular order; the block flushes its counts only if it found one.
+// deferred_ids holds max_deferred IDs, which covers every deferred segment of a valid input. deferred_count counts all
+// of them, but segments past max_deferred are neither queued nor counted by capacity, so overlapping segments cannot
+// write past the ID buffers.
 template <typename Capacities, SortOrder Order, typename BeginIterator, typename EndIterator, typename Key>
 __launch_bounds__(tiny_walk_constants::threads_per_block) _CCCL_KERNEL_ATTRIBUTES void tiny_walk_kernel(
   BeginIterator begins,
   EndIterator ends,
   unsigned num_segments,
+  int segments_per_thread,
   const Key* in,
   Key* out,
   unsigned* counts,
@@ -53,15 +55,16 @@ __launch_bounds__(tiny_walk_constants::threads_per_block) _CCCL_KERNEL_ATTRIBUTE
   unsigned* deferred_ids,
   unsigned max_deferred)
 {
-  using walk_t                     = tiny_walk_constants;
-  using sorter_t                   = agent_tiny_sort<Key>;
-  constexpr int total_bins         = Capacities::size + 1;
-  constexpr unsigned tile_segments = walk_t::threads_per_block * walk_t::segments_per_thread;
+  using walk_t                         = tiny_walk_constants;
+  using sorter_t                       = agent_tiny_sort<Key>;
+  constexpr int total_bins             = Capacities::size + 1;
+  constexpr unsigned max_tile_segments = walk_t::threads_per_block * walk_t::segments_per_thread;
+  const unsigned tile_segments         = walk_t::threads_per_block * segments_per_thread;
   // One queue each for logical warps of 1, 2, and 4 threads.
   constexpr int num_queues = 3;
   __shared__ unsigned bin_counts_shared[total_bins];
   __shared__ unsigned queue_sizes_shared[num_queues];
-  __shared__ unsigned queues_shared[num_queues][tile_segments];
+  __shared__ unsigned queues_shared[num_queues][max_tile_segments];
   __shared__ typename sorter_t::temp_storage sort_storage;
   for (int bin_idx = static_cast<int>(threadIdx.x); bin_idx < total_bins; bin_idx += static_cast<int>(blockDim.x))
   {
@@ -76,7 +79,7 @@ __launch_bounds__(tiny_walk_constants::threads_per_block) _CCCL_KERNEL_ATTRIBUTE
   // Compare tile-local indices so that the last tile cannot overflow unsigned segment IDs.
   const unsigned tile_size = (::cuda::std::min) (tile_segments, num_segments - tile_begin);
   bool has_deferred        = false;
-  for (int pass = 0; pass < walk_t::segments_per_thread; ++pass)
+  for (int pass = 0; pass < segments_per_thread; ++pass)
   {
     const unsigned idx_in_tile = (pass * walk_t::threads_per_block) + threadIdx.x;
     if (idx_in_tile < tile_size)
